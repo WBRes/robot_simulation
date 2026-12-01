@@ -1,8 +1,8 @@
 import math
+from simulation import TICK_RATE
 from navigation_algorithms import (
     CostMapSafeTurn,
     GlobalPathPlanner,
-    DynamicDangerDetector,
     norm_angle,
 )
 from movement_controller import MovementController
@@ -15,33 +15,28 @@ class HybridFSMController:
     STATE_RECOVERY = "RECOVERY"
     STATE_FREEZE = "FREEZE"
 
-    STATE_RL = "DRIVE"
-    STATE_TURN = "SAFE_TURN"
-    STATE_TURN_TO_LITTER = "SAFE_TURN"
-
     FREEZE_DISTANCE = 30.0
     FREEZE_ANGLE_CONE = 60.0
-    FREEZE_COOLDOWN = 40
-    FREEZE_POST_COOLDOWN = 120
-    FREEZE_TIMEOUT = 90
-
-    STILL_AS_STATIC_TICKS = 45
+    FREEZE_COOLDOWN = int(1.35 * TICK_RATE)
+    FREEZE_POST_COOLDOWN = int(4.0 * TICK_RATE)
+    FREEZE_TIMEOUT = int(3.0 * TICK_RATE)
+    STILL_AS_STATIC_TICKS = int(1.5 * TICK_RATE)
 
     TURN_TOL = math.radians(10)
-    TURN_TIMEOUT = 90
-    EMERGENCY_TO_TURN = 20
+    TURN_TIMEOUT = int(3.0 * TICK_RATE)
+    EMERGENCY_TO_TURN = int(0.7 * TICK_RATE)
 
-    DETOUR_TIMEOUT = 240
-    DETOUR_REPLAN_TICKS = 20
+    DETOUR_TIMEOUT = int(8.0 * TICK_RATE)
+    DETOUR_REPLAN_TICKS = int(0.7 * TICK_RATE)
     DETOUR_EXIT_CLEAR = 70.0
 
-    STALL_TICKS = 60
+    STALL_TICKS = int(2.0 * TICK_RATE)
     STALL_DIST = 6.0
-    NO_PROGRESS_LIMIT = 400
+    NO_PROGRESS_LIMIT = int(13.5 * TICK_RATE)
     MAX_RECOVERY_FAILS = 3
     WAYPOINT_SKIP_FAILS = 12
 
-    PATH_REPLAN_TICKS = 90
+    PATH_REPLAN_TICKS = int(3.0 * TICK_RATE)
     PATH_ADVANCE_DIST = 30.0
     PATH_MAX_DEVIATION = 60.0
     PATH_GOAL_TOL = 25.0
@@ -51,10 +46,6 @@ class HybridFSMController:
         self.movement = MovementController(env)
         self.safe_turn_algo = CostMapSafeTurn()
         self.planner = GlobalPathPlanner(env)
-        self.dynamic_danger_algo = DynamicDangerDetector(
-            freeze_distance=self.FREEZE_DISTANCE,
-            freeze_angle_cone_deg=self.FREEZE_ANGLE_CONE,
-        )
         self.recovery_count = 0
         self.reset()
 
@@ -99,7 +90,7 @@ class HybridFSMController:
                 continue
             dx = obj.x - rec['x']
             dy = obj.y - rec['y']
-            if math.hypot(dx, dy) < 0.05:
+            if math.hypot(dx, dy) < 0.05 * (30.0 / TICK_RATE):
                 rec['still'] += 1
             else:
                 rec['still'] = 0
@@ -134,7 +125,7 @@ class HybridFSMController:
                 continue
             vx = rec['vx'] if rec else 0.0
             vy = rec['vy'] if rec else 0.0
-            if math.hypot(vx, vy) < 0.05:
+            if math.hypot(vx, vy) < 0.05 * (30.0 / TICK_RATE):
                 return True
             if vx * (r.x - obj.x) + vy * (r.y - obj.y) < 0:
                 continue
@@ -409,16 +400,10 @@ class HybridFSMController:
             self.state_timer = 0
 
     def trigger_recovery(self):
-        # защита от двойного вызова из train_env.step()
-        if self.current_state == self.STATE_RECOVERY and self.state_timer < 10:
+        if self.current_state == self.STATE_RECOVERY and self.state_timer < int(0.35 * TICK_RATE):
             return
         self.movement.begin_recovery()
         self.no_progress_steps = 0
         self.recovery_count += 1
         self._enter(self.STATE_RECOVERY)
         self.state_timer = 0
-
-    def _angle_to(self, tx, ty):
-        r = self.env.robot
-        a = math.atan2(ty - r.y, tx - r.x)
-        return norm_angle(a - math.radians(r.direction))
