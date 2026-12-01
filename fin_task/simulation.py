@@ -3,6 +3,18 @@ import random
 import math
 from datetime import datetime
 
+LIDAR_RADII = {
+    'person': 6.0,
+    'cyclist': 6.0,
+    'litter': 5.0,
+    'car': 14.0,
+    'place': 10.0,
+    'tree': 5.0,
+}
+LOG_FILENAME = "simulation.log"
+TICK_RATE = 60
+MOVE_SCALE = 30.0 / TICK_RATE
+
 class Robot:
     def __init__(self, x, y):
         self.x = x
@@ -20,8 +32,6 @@ class Robot:
         self.camera_range = 150
         self.camera_angle = 90
 
-        self.seen_person_colors = set()
-        self.person_count = 0
         self.seen_cyclist_colors = set()
         self.cyclist_count = 0
         self.litter_count = 0
@@ -36,13 +46,11 @@ class Robot:
         self.target_type = None
         self.target_mix = 0.3
 
-        self.avoiding = False
         self.avoid_steps = 0
         self.avoid_angle = 0
 
         self.manual_mode = False
 
-        self.waypoint_timer = 0
         self.waypoint_timeout = 1200
 
     def clamp_position(self):
@@ -57,25 +65,20 @@ class Robot:
         self.clamp_position()
 
     def person_in_lidar(self, px, py, radius=6):
-        cx, cy = px, py
-        radius_sq = radius * radius
+        dx, dy = px - self.x, py - self.y
+        dist = math.hypot(dx, dy)
+        if dist - radius > self.lidar_range:
+            return False
+        if dist <= radius:
+            return True
+        ang = math.atan2(dy, dx)
+        base = math.radians(self.direction)
+        step = 2 * math.pi / self.num_rays
+        half = math.asin(min(1.0, radius / dist)) + step * 0.5
         for i in range(self.num_rays):
-            angle = math.radians(i * 360 / self.num_rays)
-            dx = math.cos(angle)
-            dy = math.sin(angle)
-            acx = cx - self.x
-            acy = cy - self.y
-            t = acx * dx + acy * dy
-            if t < 0:
-                closest_x, closest_y = self.x, self.y
-            elif t > self.lidar_range:
-                closest_x = self.x + self.lidar_range * dx
-                closest_y = self.y + self.lidar_range * dy
-            else:
-                closest_x = self.x + t * dx
-                closest_y = self.y + t * dy
-            dist_sq = (closest_x - cx) ** 2 + (closest_y - cy) ** 2
-            if dist_sq <= radius_sq:
+            a = base + i * step
+            diff = abs((a - ang + math.pi) % (2 * math.pi) - math.pi)
+            if diff <= half and self.lidar_distances[i] >= dist - radius - 1e-6:
                 return True
         return False
 
@@ -138,258 +141,6 @@ class Robot:
                     t = 'fence'
             self.lidar_distances[i] = d
             self.lidar_types[i] = t
-
-    def choose_target(self, people, cyclists):
-        if self.manual_mode:
-            return
-        wp_x, wp_y = self.waypoints[self.current_wp]
-        dx = wp_x - self.x
-        dy = wp_y - self.y
-        wp_dist = math.hypot(dx, dy)
-        if wp_dist < 80:
-            return
-        closest = None
-        min_dist = float('inf')
-        for p in people:
-            dist = math.hypot(self.x - p.x, self.y - p.y)
-            if dist <= self.lidar_range and p.color not in self.seen_person_colors:
-                if dist < min_dist:
-                    min_dist = dist
-                    closest = p
-                    self.target_type = 'person'
-        for c in cyclists:
-            dist = math.hypot(self.x - c.x, self.y - c.y)
-            if dist <= self.lidar_range and c.color not in self.seen_cyclist_colors:
-                if dist < min_dist:
-                    min_dist = dist
-                    closest = c
-                    self.target_type = 'cyclist'
-        if closest:
-            self.target = closest
-            self.following_target = True
-        else:
-            self.target = None
-            self.following_target = False
-
-    def obstacle_ahead(self, objects, distances=[40, 45, 50], angles=[-45, -20, 0, 20, 45]):
-        if self.manual_mode:
-            return None
-        detected = {'left': False, 'front': False, 'right': False}
-        for dist in distances:
-            for ang in angles:
-                rad = math.radians(self.direction + ang)
-                fx = self.x + dist * math.cos(rad)
-                fy = self.y + dist * math.sin(rad)
-                for obj in objects:
-                    if isinstance(obj, (Person, Litter, Car, PublicPlace, Cyclist)):
-                        if math.hypot(fx - obj.x, fy - obj.y) < 15:
-                            if ang < 0:
-                                detected['left'] = True
-                            elif ang > 0:
-                                detected['right'] = True
-                            else:
-                                detected['front'] = True
-        if detected['front']:
-            return 'front'
-        if detected['left'] and detected['right']:
-            return 'both'
-        if detected['left']:
-            return 'left'
-        if detected['right']:
-            return 'right'
-        return None
-
-    def avoid_collision(self, objects, min_dist=18):
-        for obj in objects:
-            dist = math.hypot(self.x - obj.x, self.y - obj.y)
-            if dist < min_dist:
-                angle = math.atan2(self.y - obj.y, self.x - obj.x)
-                self.x += self.speed * math.cos(angle)
-                self.y += self.speed * math.sin(angle)
-                self.direction = math.degrees(angle)
-                self.clamp_position()
-                return True
-        return False
-
-    def handle_manual_input(self):
-        keys = pygame.key.get_pressed()
-        dx = 0
-        dy = 0
-        if keys[pygame.K_LEFT] or keys[pygame.K_a]:
-            dx = -1
-        if keys[pygame.K_RIGHT] or keys[pygame.K_d]:
-            dx = 1
-        if keys[pygame.K_UP] or keys[pygame.K_w]:
-            dy = -1
-        if keys[pygame.K_DOWN] or keys[pygame.K_s]:
-            dy = 1
-        if dx != 0 or dy != 0:
-            length = math.hypot(dx, dy)
-            dx /= length
-            dy /= length
-            self.x += dx * self.speed
-            self.y += dy * self.speed
-            self.direction = math.degrees(math.atan2(dy, dx))
-        self.clamp_position()
-
-    # Старая логика движения
-    def move(self, people, cars, places, cyclists, trees, litters):
-        all_obstacles = people + cars + places + cyclists + trees
-
-        # На случай если робот застрял, то через 20 сек меняет маршрут
-        if not self.following_target:
-            self.waypoint_timer += 1
-
-        if self.waypoint_timer >= self.waypoint_timeout:
-            self.current_wp = (self.current_wp + 1) % len(self.waypoints)
-            self.waypoint_timer = 0
-            return
-
-        if not self.manual_mode:
-            self.avoid_collision(all_obstacles, min_dist=18)
-
-        if self.manual_mode:
-            self.avoid_collision(all_obstacles, min_dist=18)
-            self.handle_manual_input()
-            return
-
-        # 1. Преследование человека или велосипедиста
-        if self.following_target and self.target:
-            dx = self.target.x - self.x
-            dy = self.target.y - self.y
-            dist_to_target = math.hypot(dx, dy)
-            if self.target_type == 'person':
-                already_seen = self.target.color in self.seen_person_colors
-            else:
-                already_seen = self.target.color in self.seen_cyclist_colors
-            camera_sees = self.object_in_cam(self.target.x, self.target.y)
-            if camera_sees or already_seen:
-                if self.target_type == 'person':
-                    self.seen_person_colors.add(self.target.color)
-                    self.person_count += 1
-                    log_event(f"Обнаружен человек {self.target.color}, всего обнаружено: {self.person_count}")
-                    #print(f"Обнаружен человек {self.target.color}, всего обнаружено: {self.person_count}")
-                else:
-                    self.seen_cyclist_colors.add(self.target.color)
-                    self.cyclist_count += 1
-                    log_event(f"Обнаружен человек {self.target.color}, всего обнаружено: {self.person_count}")
-                    #print(f"Обнаружен человек {self.target.color}, всего обнаружено: {self.person_count}")
-                self.following_target = False
-                self.target = None
-                self.target_type = None
-                return
-            else:
-                if dist_to_target < self.camera_range - 10:
-                    if dist_to_target > 0:
-                        self.x -= (dx / dist_to_target) * self.speed * 0.5
-                        self.y -= (dy / dist_to_target) * self.speed * 0.5
-                else:
-                    wp_x, wp_y = self.waypoints[self.current_wp]
-                    wp_dx = wp_x - self.x
-                    wp_dy = wp_y - self.y
-                    wp_dist = math.hypot(wp_dx, wp_dy)
-                    move_x = ((1 - self.target_mix) * wp_dx + self.target_mix * dx)
-                    move_y = ((1 - self.target_mix) * wp_dy + self.target_mix * dy)
-                    move_len = math.hypot(move_x, move_y)
-                    if wp_dist < 8:
-                        wp_dx = 0
-                        wp_dy = 0
-                    else:
-                        wp_dx /= wp_dist
-                        wp_dy /= wp_dist
-                    if dist_to_target > 0:
-                        target_dx = dx / dist_to_target
-                    if move_len > 0.05:
-                        move_x /= move_len
-                        move_y /= move_len
-                        self.x += move_x * self.speed
-                        self.y += move_y * self.speed
-
-                        self.direction = math.degrees(math.atan2(move_y, move_x))
-                        self.following_target = False
-                        self.target = None
-                        return
-                self.avoid_collision(all_obstacles, min_dist=10)
-                self.clamp_position()
-                return
-
-        # 2. Объезд препятствий
-        if not self.avoiding:
-            obstacle = self.obstacle_ahead(all_obstacles)
-            if obstacle == 'front':
-                left_free = True
-                right_free = True
-                for dist in [30, 40, 50]:
-                    rad_left = math.radians(self.direction - 45)
-                    fx_left = self.x + dist * math.cos(rad_left)
-                    fy_left = self.y + dist * math.sin(rad_left)
-                    rad_right = math.radians(self.direction + 45)
-                    fx_right = self.x + dist * math.cos(rad_right)
-                    fy_right = self.y + dist * math.sin(rad_right)
-                    for obj in all_obstacles:
-                        if isinstance(obj, (Person, Litter, Car, PublicPlace, Cyclist)):
-                            if math.hypot(fx_left - obj.x, fy_left - obj.y) < 5:
-                                left_free = False
-                            if math.hypot(fx_right - obj.x, fy_right - obj.y) < 5:
-                                right_free = False
-                if left_free and not right_free:
-                    turn = -45
-                elif right_free and not left_free:
-                    turn = 45
-                elif left_free and right_free:
-                    turn = 45
-                else:
-                    turn = 180
-                self.avoiding = True
-                self.avoid_steps = 25
-                self.avoid_angle = self.direction + turn
-            elif obstacle == 'left':
-                self.avoiding = True
-                self.avoid_steps = 25
-                self.avoid_angle = self.direction + 30
-            elif obstacle == 'right':
-                self.avoiding = True
-                self.avoid_steps = 25
-                self.avoid_angle = self.direction - 30
-        if self.avoiding:
-            rad = math.radians(self.avoid_angle)
-            self.x += self.speed * math.cos(rad)
-            self.y += self.speed * math.sin(rad)
-            self.avoid_steps -= 1
-            if self.avoid_steps <= 0:
-                self.avoiding = False
-            else:
-                if self.obstacle_ahead(all_obstacles, distances=[30], angles=[0]) == 'front':
-                    self.avoid_angle += 20
-                    self.avoid_steps = max(self.avoid_steps, 20)
-            self.direction = self.avoid_angle
-            self.avoid_collision(all_obstacles, min_dist=15)
-            self.clamp_position()
-            return
-
-        # 3. Движение по waypoints
-        wp_x, wp_y = self.waypoints[self.current_wp]
-        dx = wp_x - self.x
-        dy = wp_y - self.y
-        dist = math.hypot(dx, dy)
-
-        for obj in (cars + trees + litters + places):
-            if math.hypot(self.x - obj.x, self.y - obj.y) < self.camera_range:
-                if math.hypot(obj.x - wp_x, obj.y - wp_y) < 45:
-                    self.current_wp = (self.current_wp + 1) % len(self.waypoints)
-                    self.waypoint_timer = 0
-                    return
-
-        if dist < 8:
-            self.current_wp = (self.current_wp + 1) % len(self.waypoints)
-            self.waypoint_timer = 0
-            return
-
-        self.x += dx / dist * self.speed
-        self.y += dy / dist * self.speed
-        self.direction = math.degrees(math.atan2(dy, dx))
-        self.clamp_position()
-
 
     def object_in_cam(self, ox, oy):
         dx = ox - self.x
@@ -457,12 +208,14 @@ class Person:
     def __init__(self, x, y, color):
         self.x = x
         self.y = y
+        self.prev_x = x
+        self.prev_y = y
         self.color = color
         self.outer_radius = 10
         self.inner_radius = 5
         self.state = 'wandering'
         self.rest_timer = 0
-        self.rest_duration = random.randint(180, 360)
+        self.rest_duration = random.randint(int(6 * TICK_RATE), int(12 * TICK_RATE))
         self.cooldown_timer = 0
         angle = random.uniform(0, 2 * math.pi)
         speed = random.uniform(0.8, 1.2)
@@ -470,28 +223,29 @@ class Person:
         self.vy = math.sin(angle) * speed
 
     def move(self, obstacles=None, buildings=None, places=None, robot=None):
+        self.prev_x, self.prev_y = self.x, self.y
         if self.state == 'resting':
             self.rest_timer += 1
             if self.rest_timer >= self.rest_duration:
                 self.state = 'wandering'
                 self.rest_timer = 0
-                self.cooldown_timer = 120
+                self.cooldown_timer = int(4 * TICK_RATE)
                 angle = random.uniform(0, 2 * math.pi)
                 speed = random.uniform(0.8, 1.2)
                 self.vx = math.cos(angle) * speed
                 self.vy = math.sin(angle) * speed
             return
-
         if self.cooldown_timer > 0:
             self.cooldown_timer -= 1
-
         if places and self.cooldown_timer == 0:
             for place in places:
                 if math.hypot(self.x - place.x, self.y - place.y) < 15:
                     self.state = 'resting'
                     self.rest_timer = 0
+                    place.visitor_count += 1
+                    place.color_seen.add(self.color)
+                    place.visitor_log.append(self.color)
                     return
-
         if buildings:
             for building in buildings:
                 dist = building.distance_to_point(self.x, self.y)
@@ -501,51 +255,36 @@ class Person:
                     for i in range(len(building.polygon)):
                         x1, y1 = building.polygon[i]
                         x2, y2 = building.polygon[(i + 1) % len(building.polygon)]
-                        dx = x2 - x1
-                        dy = y2 - y1
+                        dx, dy = x2 - x1, y2 - y1
                         if dx == 0 and dy == 0:
                             continue
                         t = max(0, min(1, ((self.x - x1) * dx + (self.y - y1) * dy) / (dx * dx + dy * dy)))
-                        proj_x = x1 + t * dx
-                        proj_y = y1 + t * dy
+                        proj_x, proj_y = x1 + t * dx, y1 + t * dy
                         d = math.hypot(self.x - proj_x, self.y - proj_y)
                         if d < min_dist:
-                            min_dist = d
-                            nearest_x, nearest_y = proj_x, proj_y
+                            min_dist, nearest_x, nearest_y = d, proj_x, proj_y
                     if min_dist > 0:
-                        push_strength = (15 - min_dist) / 15 * 2.0
-                        self.vx += ((self.x - nearest_x) / min_dist) * push_strength
-                        self.vy += ((self.y - nearest_y) / min_dist) * push_strength
-
+                        push = (15 - min_dist) / 15 * 2.0
+                        self.vx += ((self.x - nearest_x) / min_dist) * push
+                        self.vy += ((self.y - nearest_y) / min_dist) * push
         if obstacles:
             for obj in obstacles:
                 dist = math.hypot(self.x - obj.x, self.y - obj.y)
-                if dist < 15:
-                    dx = self.x - obj.x
-                    dy = self.y - obj.y
-                    if dist > 0:
-                        push = (15 - dist) / 15 * 1.2
-                        self.vx += (dx / dist) * push
-                        self.vy += (dy / dist) * push
-
+                if 0 < dist < 15:
+                    push = (15 - dist) / 15 * 1.2
+                    self.vx += ((self.x - obj.x) / dist) * push
+                    self.vy += ((self.y - obj.y) / dist) * push
         if robot is not None:
             dist = math.hypot(self.x - robot.x, self.y - robot.y)
-            if dist < 20:
-                dx = self.x - robot.x
-                dy = self.y - robot.y
-                if dist > 0:
-                    push = (20 - dist) / 20 * 2.0
-                    self.vx += (dx / dist) * push
-                    self.vy += (dy / dist) * push
-
+            if 0 < dist < 20:
+                push = (20 - dist) / 20 * 2.0
+                self.vx += ((self.x - robot.x) / dist) * push
+                self.vy += ((self.y - robot.y) / dist) * push
         speed = math.hypot(self.vx, self.vy)
         if speed > 1.5:
-            self.vx = (self.vx / speed) * 1.5
-            self.vy = (self.vy / speed) * 1.5
-
-        self.x += self.vx
-        self.y += self.vy
-
+            self.vx, self.vy = self.vx / speed * 1.5, self.vy / speed * 1.5
+        self.x += self.vx * MOVE_SCALE
+        self.y += self.vy * MOVE_SCALE
         body = 10
         if self.x < body: self.x, self.vx = body, -self.vx
         if self.x > 800 - body: self.x, self.vx = 800 - body, -self.vx
@@ -553,15 +292,14 @@ class Person:
         if self.y > 600 - body: self.y, self.vy = 600 - body, -self.vy
 
     def draw(self, screen, robot, show_all_people):
+        in_cam = robot.object_in_cam(self.x, self.y)
         if show_all_people:
             color = self.color
         else:
-            in_lidar = robot.person_in_lidar(self.x, self.y, radius=self.outer_radius)
-            in_cam = robot.object_in_cam(self.x, self.y)
+            in_lidar = robot.person_in_lidar(self.x, self.y, radius=LIDAR_RADII['person'])
             if not (in_lidar or in_cam):
                 return
             color = self.color if in_cam else (150, 150, 150)
-
         points = []
         for i in range(10):
             angle = math.radians(i * 36 - 90)
@@ -569,7 +307,7 @@ class Person:
             points.append((self.x + r * math.cos(angle), self.y + r * math.sin(angle)))
         pygame.draw.polygon(screen, color, points, 0)
         pygame.draw.polygon(screen, (0, 0, 0), points, 1)
-        if self.state == 'resting' and in_cam:
+        if self.state == 'resting' and (show_all_people or in_cam):
             pygame.draw.circle(screen, (255, 255, 0), (int(self.x), int(self.y - 15)), 3)
 
 class Cyclist:
@@ -604,7 +342,7 @@ class Cyclist:
                     self.stopped = True
                     self.stopped_for_robot = True
                     self.robot_stop_distance = dist
-                    self.stop_timer = 60
+                    self.stop_timer = int(2 * TICK_RATE)
                     return
         else:
             if self.stopped_for_robot:
@@ -625,7 +363,7 @@ class Cyclist:
                     self.direction = -self.direction
                     break
 
-        self.x += self.direction * self.speed
+        self.x += self.direction * self.speed * MOVE_SCALE
         if self.x < min_x:
             self.x = min_x
             self.direction = 1
@@ -637,7 +375,7 @@ class Cyclist:
         if show_all_cyclists:
             color = self.color
         else:
-            in_lidar = robot.person_in_lidar(self.x, self.y, radius=10)
+            in_lidar = robot.person_in_lidar(self.x, self.y, radius=LIDAR_RADII['cyclist'])
             in_cam = robot.object_in_cam(self.x, self.y)
             if not (in_lidar or in_cam):
                 return
@@ -662,6 +400,7 @@ class Litter:
         self.x = x
         self.y = y
         self.counted = False
+        self.detected = False
 
     def draw(self, screen, robot, show_all_litters):
         if show_all_litters or self.counted:
@@ -697,7 +436,7 @@ class Car:
         if show_all_cars or self.counted:
             pass
         else:
-            in_lidar = robot.person_in_lidar(self.x, self.y, radius=20)
+            in_lidar = robot.person_in_lidar(self.x, self.y, radius=LIDAR_RADII['car'])
             in_cam = robot.object_in_cam(self.x, self.y)
             if not (in_lidar or in_cam):
                 return
@@ -723,13 +462,14 @@ class PublicPlace:
         self.radius = 40
         self.visitor_count = 0
         self.color_seen = set()
+        self.visitor_log = []
         self.counted = False
 
     def draw(self, screen, robot, show_all_public_places):
         if show_all_public_places or self.counted:
             pass
         else:
-            in_lidar = robot.person_in_lidar(self.x, self.y, radius=40)
+            in_lidar = robot.person_in_lidar(self.x, self.y, radius=LIDAR_RADII['place'])
             in_cam = robot.object_in_cam(self.x, self.y)
             if not (in_lidar or in_cam):
                 return
@@ -842,7 +582,7 @@ class Tree:
         if show_all_trees or self.counted:
             pass
         else:
-            in_lidar = robot.person_in_lidar(self.x, self.y, radius=45)
+            in_lidar = robot.person_in_lidar(self.x, self.y, radius=LIDAR_RADII['tree'])
             in_cam = robot.object_in_cam(self.x, self.y)
             if not (in_lidar or in_cam):
                 return
@@ -928,40 +668,31 @@ class Building:
         pygame.draw.polygon(screen, (100, 100, 100), self.polygon)
         pygame.draw.polygon(screen, (60, 60, 60), self.polygon, 2)
 
-
-def generate_good_position(pos, x_range, y_range, min_dist=20, max_attempts=100):
-    for i in range(max_attempts):
-        x = random.randint(x_range[0], x_range[1])
-        y = random.randint(y_range[0], y_range[1])
-        conflict = True
-        for (px, py) in pos:
-            if math.hypot(x - px, y - py) < min_dist:
-                conflict = False
-                break
-        if conflict:
-            return [x, y]
-    print('bad')
-    return [random.randint(x_range[0], x_range[1]), random.randint(y_range[0], y_range[1])]
-
-
 def build_lidar_obstacles(people, cyclists, litters, cars, places, trees):
     obstacles = []
     for p in people:
-        obstacles.append((p.x, p.y, 6, 'person'))
+        obstacles.append((p.x, p.y, LIDAR_RADII['person'], 'person'))
     for c in cyclists:
-        obstacles.append((c.x, c.y, 6, 'cyclist'))
+        obstacles.append((c.x, c.y, LIDAR_RADII['cyclist'], 'cyclist'))
     for l in litters:
-        obstacles.append((l.x, l.y, 5, 'litter'))
+        obstacles.append((l.x, l.y, LIDAR_RADII['litter'], 'litter'))
     for car in cars:
-        obstacles.append((car.x, car.y, 14, 'car'))
+        obstacles.append((car.x, car.y, LIDAR_RADII['car'], 'car'))
     for pl in places:
-        obstacles.append((pl.x, pl.y, 10, 'place'))
+        obstacles.append((pl.x, pl.y, LIDAR_RADII['place'], 'place'))
     for t in trees:
-        obstacles.append((t.x, t.y, 5, 'tree'))
+        obstacles.append((t.x, t.y, LIDAR_RADII['tree'], 'tree'))
     return obstacles
 
 
-def log_event(message):
-    with open("simulation.log", "a", encoding="utf-8") as f:
+def log_event(message, filename=None):
+    name = filename or LOG_FILENAME
+    with open(name, "a", encoding="utf-8") as f:
         timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         f.write(f"[{timestamp}] {message}\n")
+
+
+def reset_log(filename=None):
+    name = filename or LOG_FILENAME
+    with open(name, "w", encoding="utf-8") as f:
+        f.write("")
