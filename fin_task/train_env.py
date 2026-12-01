@@ -1,17 +1,19 @@
 import math
+import random
 import numpy as np
 import gymnasium as gym
 from gymnasium import spaces
 import pygame
-
+from navigation_algorithms import GlobalPathPlanner
 from simulation import (
     Robot, Person, Cyclist, Litter, Car, PublicPlace, Tree, Building,
-    build_lidar_obstacles,
+    build_lidar_obstacles, log_event, reset_log, LIDAR_RADII, TICK_RATE,
 )
 
 
 class RobotEnvWaypoints(gym.Env):
-    metadata = {'render_modes': ['human'], 'render_fps': 60}
+    SPEED_MULTIPLIER = 2
+    metadata = {'render_modes': ['human'], 'render_fps': TICK_RATE * SPEED_MULTIPLIER}
 
     WIDTH, HEIGHT = 800, 600
     BIKE_PATH_Y = 150
@@ -28,9 +30,10 @@ class RobotEnvWaypoints(gym.Env):
     COLLISION_RADIUS = 12
     ROBOT_RADIUS = 13.0
     FENCE_MARGIN = 12.0
+    LITTER_OBJ_MARGIN = 6.0
 
-    WAYPOINT_RADIUS = 30
-    LITTER_MAGNET_RADIUS = 100
+    DEFAULT_MAX_STEPS = 20000
+    DEFAULT_WP_RADIUS = 40
 
     # Награды
     R_STEP = -0.2
@@ -43,19 +46,17 @@ class RobotEnvWaypoints(gym.Env):
     R_COLLISION_DYNAMIC = -50.0
     R_BOUNDARY = -10.0
 
-    DEFAULT_MAX_STEPS = 8000
-
     def __init__(self, render_mode=None, max_steps=None, num_waypoints=None,
                  stage=1, fsm_enabled=True, reward_kwargs=None, env_kwargs=None):
         super().__init__()
         self.render_mode = render_mode
         self._prev_fsm_state = None
-        self._prev_movement_mode = None
 
         # Базовая конфигурация
         cfg = {
             'wp': 6,
-            'wp_radius': 40,
+            'wp_radius': self.DEFAULT_WP_RADIUS,
+            'max_steps': self.DEFAULT_MAX_STEPS,
             'num_cars': 1,
             'num_places': 1,
             'num_trees': 1,
@@ -63,7 +64,6 @@ class RobotEnvWaypoints(gym.Env):
             'num_cyclists': 0,
             'num_buildings': 0,
             'litters_range': (1, 2),
-            'max_steps': 10000,
             'fsm_enabled': fsm_enabled,
         }
 
@@ -85,11 +85,10 @@ class RobotEnvWaypoints(gym.Env):
 
         self.cfg = cfg
         self.fsm_enabled = fsm_enabled
-
-        self.max_steps = max_steps if max_steps is not None else cfg.get('max_steps', 2000)
         n_wp = num_waypoints if num_waypoints is not None else cfg.get('wp', 6)
         self.route = list(self.WAYPOINTS[:n_wp])
-        self.waypoint_radius = cfg.get('wp_radius', 40)
+        self.max_steps = max_steps if max_steps is not None else cfg.get('max_steps', self.DEFAULT_MAX_STEPS)
+        self.waypoint_radius = cfg.get('wp_radius', self.DEFAULT_WP_RADIUS)
 
         self.stage = stage
         self.NUM_PEOPLE = cfg.get('num_people', 0)
@@ -115,7 +114,6 @@ class RobotEnvWaypoints(gym.Env):
         self.step_count = 0
         self.prev_target_dist = None
         self.prev_litter_dist = None
-        self.prev_wp_dist = None
         self.initial_litters = 1
 
         self.screen = None
@@ -132,23 +130,8 @@ class RobotEnvWaypoints(gym.Env):
             'waypoints_completed': 0,
             'circles_completed': 0,
         }
-        self._prev_robot_x = 0.0
-        self._prev_robot_y = 0.0
 
-        self.REAL_MAX_SPEED = 0.5
-        self.LINEAR_ACCELERATION = 0.15
-        self.ANGULAR_ACCELERATION = 0.5
-        self.current_linear_vel = 0.0
-        self.current_angular_vel = 0.0
-
-        self.FRICTION = 0.85
         self.buildings = []
-        self.obstacles = []
-
-        self.turning_to_target = False
-        self.target_angle = 0.0
-        self.turn_steps = 0
-        self.max_turn_steps = 60
 
         self.collision_cd = 0
         self.boundary_cd = 0
@@ -159,7 +142,13 @@ class RobotEnvWaypoints(gym.Env):
 
         self.emergency_ticks = 0
         self._last_recovery_count = 0
-        self.debug_log = True
+
+        self.log_enabled = True
+        self.show_all_objects = False
+        self._place_visits = {}
+        self._detected_litters = set()
+        reset_log()
+        log_event("Запуск симуляции")
 
         if self.fsm_enabled:
             from hybrid_fsm import HybridFSMController
@@ -174,6 +163,7 @@ class RobotEnvWaypoints(gym.Env):
 
     def reset(self, seed=None, options=None):
         super().reset(seed=seed)
+        random.seed(int(self.np_random.integers(0, 2**31 - 1)))
         cfg = self.cfg
 
         if 'litters_range' in cfg:
@@ -190,17 +180,8 @@ class RobotEnvWaypoints(gym.Env):
         self.phase = 'route'
         self.prev_target_dist = None
         self.prev_litter_dist = None
-        self.prev_wp_dist = None
-        self._prev_visible_count = 0
         self.collision_cd = 0
         self.boundary_cd = 0
-        self.current_linear_vel = 0.0
-        self.current_angular_vel = 0.0
-
-        self.turning_to_target = False
-        self.target_angle = 0.0
-        self.turn_steps = 0
-        self.no_progress_steps = 0
 
         self.emergency_ticks = 0
         self._last_recovery_count = 0
@@ -220,7 +201,6 @@ class RobotEnvWaypoints(gym.Env):
         for i, (xr, yr, wr, hr) in enumerate(building_configs):
             if i >= self.NUM_BUILDINGS:
                 break
-
             for attempt in range(50):
                 x = float(self.np_random.uniform(xr[0], xr[1]))
                 y = float(self.np_random.uniform(yr[0], yr[1]))
@@ -232,13 +212,17 @@ class RobotEnvWaypoints(gym.Env):
                     continue
                 if x < 40 or x + w > 760 or y < 40 or y + h > 560:
                     continue
-
                 polygon = [(x, y), (x + w, y), (x + w, y + h), (x, y + h)]
                 building = Building(polygon)
-
                 valid = True
-                for other_b in self.buildings:
-                    if math.hypot(building.x - other_b.x, building.y - other_b.y) < 150:
+                gap = 60.0
+                for ob in self.buildings:
+                    ox1 = min(p[0] for p in ob.polygon)
+                    ox2 = max(p[0] for p in ob.polygon)
+                    oy1 = min(p[1] for p in ob.polygon)
+                    oy2 = max(p[1] for p in ob.polygon)
+                    if not (x + w + gap < ox1 or ox2 + gap < x or
+                            y + h + gap < oy1 or oy2 + gap < y):
                         valid = False
                         break
                 if valid:
@@ -285,39 +269,43 @@ class RobotEnvWaypoints(gym.Env):
         self.wp_idx = 0
         self.robot.direction = float(self.np_random.uniform(0, 360))
 
-        for _ in range(self.NUM_PEOPLE):
-            x, y = self._free_spot(100, 700, 100, 500, min_dist=30,
-                                   allow_paths=True, allow_parking=False)
-            self.people.append(Person(x, y, str(self.np_random.choice(colors))))
-
-        for _ in range(self.NUM_CYCLISTS):
-            x, y = self._free_spot(50, 750, self.BIKE_PATH_Y - 10,
-                                   self.BIKE_PATH_Y + 10, min_dist=40,
-                                   allow_paths=True, allow_parking=False)
-            direction = 1 if self.np_random.random() < 0.5 else -1
-            self.cyclists.append(Cyclist(x, y, direction, str(self.np_random.choice(colors))))
-
-        self._spawn_litter()
-        self.initial_litters = max(1, len(self.litters))
-
-        for _ in range(self.NUM_CARS):
-            x, y = self._free_spot(715, 745, 415, 545, min_dist=75)
+        for (x, y) in self._parking_spots(self.NUM_CARS):
             self.cars.append(Car(x, y))
 
         place_types = ['скамейка', 'скамейка', 'турник', 'беседка']
         for _ in range(self.NUM_PLACES):
-            x, y = self._free_spot(50, 750, 50, 550, min_dist=40,
+            spot = self._free_spot(50, 750, 50, 550, min_dist=45,
                                    allow_paths=False, allow_parking=False)
-            self.places.append(PublicPlace(x, y, str(self.np_random.choice(place_types))))
+            if spot is not None:
+                self.places.append(PublicPlace(spot[0], spot[1],
+                                               str(self.np_random.choice(place_types))))
 
         tree_types = ['Ёлка', 'Дуб']
         for _ in range(self.NUM_TREES):
-            x, y = self._free_spot(50, 680, 50, 550, min_dist=50,
+            spot = self._free_spot(50, 680, 50, 550, min_dist=50,
                                    allow_paths=False, allow_parking=False)
-            self.trees.append(Tree(x, y, str(self.np_random.choice(tree_types))))
+            if spot is not None:
+                self.trees.append(Tree(spot[0], spot[1],
+                                       str(self.np_random.choice(tree_types))))
 
-        if self.route or self.litters:
-            self._start_turning_to_target()
+        for _ in range(self.NUM_PEOPLE):
+            spot = self._free_spot(100, 700, 100, 500, min_dist=30,
+                                   allow_paths=True, allow_parking=False)
+            if spot is not None:
+                self.people.append(Person(spot[0], spot[1],
+                                          str(self.np_random.choice(colors))))
+
+        for _ in range(self.NUM_CYCLISTS):
+            spot = self._free_spot(50, 750, self.BIKE_PATH_Y - 10,
+                                   self.BIKE_PATH_Y + 10, min_dist=40,
+                                   allow_paths=True, allow_parking=False)
+            if spot is not None:
+                direction = 1 if self.np_random.random() < 0.5 else -1
+                self.cyclists.append(Cyclist(spot[0], spot[1], direction,
+                                             str(self.np_random.choice(colors))))
+
+        self._spawn_litter()
+        self.initial_litters = max(1, len(self.litters))
 
         if self.fsm is not None:
             self.fsm.reset()
@@ -325,6 +313,17 @@ class RobotEnvWaypoints(gym.Env):
         self._update_sensors()
         if self.render_mode == 'human':
             self._render_frame()
+
+        self._place_visits = {id(p): 0 for p in self.places}
+        self._detected_litters = set()
+        self._prev_fsm_state = None
+        self._log(f"Новый эпизод: stage={self.stage}, зданий={len(self.buildings)}, "
+                  f"людей={len(self.people)}, велосипедистов={len(self.cyclists)}, "
+                  f"мусора={len(self.litters)}, робот=({self.robot.x:.0f}, {self.robot.y:.0f}) ")
+        for l in self.litters:
+            self._log(f"Мусор размещён в ({l.x:.0f}, {l.y:.0f})")
+        self._log_world_events()
+
         return self._get_observation(), {}
 
     def set_reward_params(self, **kwargs):
@@ -335,48 +334,38 @@ class RobotEnvWaypoints(gym.Env):
 
     def _spawn_litter(self):
         for _ in range(self.NUM_LITTERS):
-            if self.np_random.random() < 0.8:
-                if self.np_random.random() < 0.5:
-                    base_x = float(self.np_random.uniform(50, 750))
-                    base_y = float(self.np_random.uniform(self.BIKE_PATH_Y - 20, self.BIKE_PATH_Y + 20))
+            placed = False
+            for _ in range(60):
+                if self.np_random.random() < 0.8:
+                    if self.np_random.random() < 0.5:
+                        bx = float(self.np_random.uniform(60, 740))
+                        by = self.BIKE_PATH_Y + float(self.np_random.uniform(-20, 20))
+                    else:
+                        bx = float(self.np_random.uniform(60, 740))
+                        by = float(self.np_random.uniform(492, 518))
+                elif self.places:
+                    place = self.places[int(self.np_random.integers(0, len(self.places)))]
+                    ang = float(self.np_random.uniform(0, 2 * math.pi))
+                    rad = float(self.np_random.uniform(20, 40))
+                    bx = place.x + rad * math.cos(ang)
+                    by = place.y + rad * math.sin(ang)
                 else:
-                    base_x = float(self.np_random.uniform(50, 750))
-                    base_y = float(self.np_random.uniform(490, 520))
-            else:
-                if self.places:
-                    place = self.np_random.choice(self.places)
-                    base_x = float(self.np_random.uniform(max(50, place.x - 40), min(750, place.x + 40)))
-                    base_y = float(self.np_random.uniform(max(50, place.y - 40), min(550, place.y + 40)))
-                else:
-                    base_x = float(self.np_random.uniform(50, 750))
-                    base_y = float(self.np_random.uniform(self.BIKE_PATH_Y - 20, self.BIKE_PATH_Y + 20))
-            valid = False
-            for _ in range(50):
-                test_x = base_x + float(self.np_random.uniform(-15, 15))
-                test_y = base_y + float(self.np_random.uniform(-15, 15))
-                test_x = max(40, min(760, test_x))
-                test_y = max(40, min(560, test_y))
-                too_close = False
-                for group in (self.people, self.cyclists, self.litters,
-                              self.cars, self.places, self.trees):
-                    for obj in group:
-                        if math.hypot(test_x - obj.x, test_y - obj.y) < 15:
-                            too_close = True
-                            break
-                    if too_close:
-                        break
-                in_building = False
-                for b in self.buildings:
-                    if b.contains_point(test_x, test_y) or b.distance_to_point(test_x, test_y) < 15:
-                        in_building = True
-                        break
-                if not too_close and not in_building:
-                    x, y = test_x, test_y
-                    valid = True
+                    bx = float(self.np_random.uniform(60, 740))
+                    by = self.BIKE_PATH_Y + float(self.np_random.uniform(-20, 20))
+                x = max(30.0, min(self.WIDTH - 30.0, bx))
+                y = max(30.0, min(self.HEIGHT - 30.0, by))
+                if self._litter_spot_ok(x, y):
+                    self.litters.append(Litter(x, y))
+                    placed = True
                     break
-            if not valid:
-                x, y = base_x, base_y
-            self.litters.append(Litter(x, y))
+            if placed:
+                continue
+            spot = self._free_spot(40, self.WIDTH - 40, 40, self.HEIGHT - 40,
+                                   min_dist=14, allow_paths=True, allow_parking=False)
+            if spot is not None and self._litter_spot_ok(spot[0], spot[1]):
+                self.litters.append(Litter(spot[0], spot[1]))
+            else:
+                self._log("Мусор не размещён: свободное место не найдено")
 
     def _shaping_target(self):
         r = self.robot
@@ -434,18 +423,12 @@ class RobotEnvWaypoints(gym.Env):
             if self._is_litter_visible(l) and math.hypot(l.x - r.x, l.y - r.y) <= self.COLLECT_RADIUS:
                 self.litters.remove(l)
                 collected += 1
+                self._log(f"Мусор собран в ({l.x:.0f}, {l.y:.0f}); осталось {len(self.litters)}")
         if collected:
             self.prev_target_dist = None
+            self.prev_litter_dist = None
             self.stats['litter_collected'] += collected
         return collected
-
-    def _calculate_target_angle(self):
-        target = self._shaping_target()
-        if target is None:
-            return None
-        dx = target[0] - self.robot.x
-        dy = target[1] - self.robot.y
-        return math.degrees(math.atan2(dy, dx)) % 360
 
     def _is_object_visible_in_cameras(self, obj_x, obj_y):
         dx = obj_x - self.robot.x
@@ -488,93 +471,125 @@ class RobotEnvWaypoints(gym.Env):
             angle_diff = abs(angle_to_litter - cam_dir)
             angle_diff = min(angle_diff, 360 - angle_diff)
             if angle_diff <= r.camera_angle / 2:
+                if self._ray_intersects_building(r.x, r.y, litter.x, litter.y):
+                    return False
                 return True
         return False
 
-    def _start_turning_to_target(self):
-        angle = self._calculate_target_angle()
-        if angle is not None:
-            self.turning_to_target = True
-            self.target_angle = angle
-            self.turn_steps = 0
-
-    def _free_spot(self, x_lo, x_hi, y_lo, y_hi, min_dist=20,
-                   allow_paths=False, allow_parking=False, max_attempts=200):
+    def _try_free_spot(self, x_lo, x_hi, y_lo, y_hi, min_dist,
+                       allow_paths, allow_parking, max_attempts):
         taken = [(self.robot.x, self.robot.y)] + list(self.route)
         for group in (self.people, self.cyclists, self.litters,
                       self.cars, self.places, self.trees):
             for obj in group:
                 taken.append((obj.x, obj.y))
 
-        x, y = (x_lo + x_hi) / 2, (y_lo + y_hi) / 2
+        def zone_ok(x, y):
+            if x < 30 or x > self.WIDTH - 30 or y < 30 or y > self.HEIGHT - 30:
+                return False
+            if not allow_paths and (abs(y - self.BIKE_PATH_Y) < 10 or 490 <= y <= 610):
+                return False
+            if not allow_parking and (700 <= x <= 800 and 400 <= y <= 550):
+                return False
+            for b in self.buildings:
+                if b.contains_point(x, y) or b.distance_to_point(x, y) < 20:
+                    return False
+            return True
+
+        def clearance(x, y):
+            best = 1e9
+            for tx, ty in taken:
+                d = math.hypot(x - tx, y - ty)
+                if d < best:
+                    best = d
+            return best
+
         for _ in range(max_attempts):
             x = float(self.np_random.uniform(x_lo, x_hi))
             y = float(self.np_random.uniform(y_lo, y_hi))
-            if not all(math.hypot(x - tx, y - ty) >= min_dist for tx, ty in taken):
-                continue
-            inside_or_close_to_building = False
-            for b in self.buildings:
-                if b.contains_point(x, y) or b.distance_to_point(x, y) < min_dist:
-                    inside_or_close_to_building = True
-                    break
-            if inside_or_close_to_building:
-                continue
-            on_bike_path = abs(y - self.BIKE_PATH_Y) < 10
-            on_lower_path = 490 <= y <= 610
-            if not allow_paths and (on_bike_path or on_lower_path):
-                continue
-            in_parking = (700 <= x <= 800 and 400 <= y <= 550)
-            if not allow_parking and in_parking:
-                continue
-            margin = 30
-            if x < margin or x > self.WIDTH - margin or y < margin or y > self.HEIGHT - margin:
-                continue
-            return x, y
-        return float(x), float(y)
-
-    def _free_spot_around(self, cx, cy, radius, min_dist):
-        taken = [(self.robot.x, self.robot.y)]
-        for group in (self.people, self.cyclists, self.litters,
-                      self.cars, self.places, self.trees):
-            for obj in group:
-                taken.append((obj.x, obj.y))
-        for _ in range(100):
-            angle = self.np_random.uniform(0, 2 * math.pi)
-            dist = self.np_random.uniform(min_dist, radius)
-            x = cx + dist * math.cos(angle)
-            y = cy + dist * math.sin(angle)
-            if 50 <= x <= 750 and 50 <= y <= 550:
-                if all(math.hypot(x - tx, y - ty) >= min_dist for tx, ty in taken):
-                    return float(x), float(y)
-        return self._free_spot_along_path()
-
-    def _free_spot_along_path(self):
-        for _ in range(50):
-            if self.np_random.random() < 0.5:
-                x = float(self.np_random.uniform(100, 700))
-                y = self.BIKE_PATH_Y + float(self.np_random.uniform(-20, 20))
-            else:
-                x = float(self.np_random.uniform(100, 700))
-                y = float(self.np_random.uniform(490, 510))
-            if 50 <= x <= 750 and 50 <= y <= 550:
+            if zone_ok(x, y) and clearance(x, y) >= min_dist:
                 return x, y
-        return float(self.np_random.uniform(50, 750)), float(self.np_random.uniform(50, 550))
 
-    def _point_in_polygon(self, x, y, polygon):
-        n = len(polygon)
-        inside = False
-        p1x, p1y = polygon[0]
-        for i in range(n + 1):
-            p2x, p2y = polygon[i % n]
-            if y > min(p1y, p2y):
-                if y <= max(p1y, p2y):
-                    if x <= max(p1x, p2x):
-                        if p1y != p2y:
-                            xinters = (y - p1y) * (p2x - p1x) / (p2y - p1y) + p1x
-                        if p1x == p2x or x <= xinters:
-                            inside = not inside
-            p1x, p1y = p2x, p2y
-        return inside
+        best, best_c = None, -1.0
+        step = 8.0
+        yy = float(y_lo)
+        while yy <= y_hi:
+            xx = float(x_lo)
+            while xx <= x_hi:
+                if zone_ok(xx, yy):
+                    c = clearance(xx, yy)
+                    if c > best_c:
+                        best_c, best = c, (xx, yy)
+                xx += step
+            yy += step
+        if best is not None and best_c >= min_dist:
+            return best
+        return None
+
+    def _free_spot(self, x_lo, x_hi, y_lo, y_hi, min_dist=20,
+                   allow_paths=False, allow_parking=False, max_attempts=200):
+        spot = self._try_free_spot(x_lo, x_hi, y_lo, y_hi, min_dist,
+                                   allow_paths, allow_parking, max_attempts)
+        if spot is None:
+            spot = self._try_free_spot(40, self.WIDTH - 40, 40, self.HEIGHT - 40,
+                                       min_dist, allow_paths, allow_parking, 300)
+        if spot is None:
+            spot = self._try_free_spot(40, self.WIDTH - 40, 40, self.HEIGHT - 40,
+                                       max(12.0, min_dist * 0.6),
+                                       allow_paths, allow_parking, 300)
+        return spot
+
+    def _parking_spots(self, count):
+        slots = []
+        for y in (420.0, 465.0, 510.0, 545.0):
+            for x in (725.0, 760.0):
+                if len(slots) >= count:
+                    return slots
+                if any(math.hypot(x - sx, y - sy) < 45 for sx, sy in slots):
+                    continue
+                if any(math.hypot(x - wx, y - wy) < 45 for wx, wy in self.route):
+                    continue
+                bad = False
+                for b in self.buildings:
+                    if b.contains_point(x, y) or b.distance_to_point(x, y) < 30:
+                        bad = True
+                        break
+                if bad:
+                    continue
+                jx = float(self.np_random.uniform(-6, 6))
+                jy = float(self.np_random.uniform(-6, 6))
+                slots.append((x + jx, y + jy))
+        return slots
+
+    def _litter_spot_ok(self, x, y):
+        P = GlobalPathPlanner
+        keep = P.HARD_CLEAR - self.LITTER_OBJ_MARGIN
+
+        edge = self.FENCE_MARGIN + keep
+        if x < edge or x > self.WIDTH - edge or y < edge or y > self.HEIGHT - edge:
+            return False
+        for b in self.buildings:
+            if b.contains_point(x, y) or b.distance_to_point(x, y) < P.HARD_CLEAR + 2.0:
+                return False
+        if math.hypot(x - self.robot.x, y - self.robot.y) < self.COLLECT_RADIUS:
+            return False
+
+        static = ([(o, P.CAR_R) for o in self.cars]
+                  + [(o, P.PLACE_R) for o in self.places]
+                  + [(o, P.TREE_R) for o in self.trees])
+        for obj, r in static:
+            if math.hypot(x - obj.x, y - obj.y) < r + keep:
+                return False
+
+        dyn_clear = 2 * LIDAR_RADII['person'] + 2.0
+        for obj in self.people + self.cyclists:
+            if math.hypot(x - obj.x, y - obj.y) < dyn_clear:
+                return False
+        lit_clear = 2 * LIDAR_RADII['litter'] + 4.0
+        for obj in self.litters:
+            if math.hypot(x - obj.x, y - obj.y) < lit_clear:
+                return False
+        return True
 
     def _blocking_collision(self):
         r = self.robot
@@ -634,8 +649,8 @@ class RobotEnvWaypoints(gym.Env):
         prev_x, prev_y = r.x, r.y
 
         # Применяем скорость
-        linear_vel_pix_per_tick = (linear_vel_m_s * self.PIXELS_PER_METER) / 30.0
-        angular_vel_deg_per_tick = math.degrees(angular_vel_rad_s) / 30.0
+        linear_vel_pix_per_tick = (linear_vel_m_s * self.PIXELS_PER_METER) / TICK_RATE
+        angular_vel_deg_per_tick = math.degrees(angular_vel_rad_s) / TICK_RATE
         r.apply_velocity(linear_vel_pix_per_tick, angular_vel_deg_per_tick)
 
         # Проверяем блокирующую коллизию
@@ -646,8 +661,16 @@ class RobotEnvWaypoints(gym.Env):
             if self.fsm is not None:
                 self.fsm.movement.hard_stop()
 
+        self.stats['distance_traveled'] += math.hypot(r.x - prev_x, r.y - prev_y)
+
         # Обновляем сенсоры после движения
         self._update_sensors()
+
+        self._log_world_events()
+        if self.fsm is not None and self.fsm.current_state != self._prev_fsm_state:
+            self._log(f"FSM: {self._prev_fsm_state} - {self.fsm.current_state}, "
+                      f"шаг {self.step_count}, ({r.x:.0f}, {r.y:.0f})")
+            self._prev_fsm_state = self.fsm.current_state
 
         # Награды
         terminated = False
@@ -655,7 +678,7 @@ class RobotEnvWaypoints(gym.Env):
 
         # Детектор застревания
         self._stuck_steps += 1
-        if self._stuck_steps >= 60:
+        if self._stuck_steps >= int(2.0 * TICK_RATE):
             moved = math.hypot(r.x - self._stuck_x, r.y - self._stuck_y)
             if moved < 10.0:
                 reward -= 10.0
@@ -695,6 +718,9 @@ class RobotEnvWaypoints(gym.Env):
             if math.hypot(r.x - wp_x, r.y - wp_y) <= self.waypoint_radius:
                 reward += self.R_WAYPOINT
                 self.wp_idx += 1
+                self.stats['waypoints_completed'] += 1
+                self._log(f"Достигнута контрольная точка {self.wp_idx}/{len(self.route)} "
+                          f"в ({wp_x:.0f}, {wp_y:.0f})")
                 self.prev_target_dist = None
                 if self.wp_idx >= len(self.route):
                     reward += self.R_ROUTE_DONE
@@ -711,16 +737,15 @@ class RobotEnvWaypoints(gym.Env):
 
         hit = block if block else ('dynamic' if self._dynamic_hit() else None)
         if hit and self.collision_cd == 0:
+            self._log(f"Столкновение ({hit}) в ({r.x:.0f}, {r.y:.0f}), шаг {self.step_count}")
             if hit == 'dynamic':
                 reward += self.R_COLLISION_DYNAMIC
                 self.stats['collisions_dynamic'] += 1
-                self.collision_cd = 40
+                self.collision_cd = int(1.35 * TICK_RATE)
             else:
                 reward += self.R_COLLISION_STATIC
                 self.stats['collisions_static'] += 1
-                self.collision_cd = 80
-                if self.fsm is not None:
-                    self.fsm.trigger_recovery()
+                self.collision_cd = int(2.7 * TICK_RATE)
             if self.fsm is not None:
                 self.fsm.trigger_recovery()
 
@@ -734,7 +759,9 @@ class RobotEnvWaypoints(gym.Env):
             self.boundary_cd -= 1
         if dist_to_edge <= 12 and self.boundary_cd == 0:
             reward += self.R_BOUNDARY
-            self.boundary_cd = 50
+            self.boundary_cd = int(1.7 * TICK_RATE)
+
+        self.stats['total_reward'] += reward
 
         truncated = self.step_count >= self.max_steps
 
@@ -755,11 +782,10 @@ class RobotEnvWaypoints(gym.Env):
             path = getattr(self.fsm, 'path', None)
             info['path_len'] = getattr(planner, 'last_path_len', 0.0) if planner else 0.0
             info['path_points'] = len(path) if path else 0
-            if self.debug_log and info['recoveries'] != self._last_recovery_count:
+            if info['recoveries'] != self._last_recovery_count:
                 self._last_recovery_count = info['recoveries']
-                print(f"[{self.step_count}] RECOVERY #{info['recoveries']} "
-                      f"state={self.fsm.current_state} wp={self.wp_idx} "
-                      f"pos=({r.x:.0f},{r.y:.0f})")
+                self._log(f"RECOVERY #{info['recoveries']} в ({r.x:.0f}, {r.y:.0f}), "
+                          f"состояние {self.fsm.current_state}, wp={self.wp_idx}")
 
         if self.render_mode == 'human':
             self._render_frame()
@@ -772,6 +798,26 @@ class RobotEnvWaypoints(gym.Env):
             self.cars, self.places, self.trees)
         self.robot.update_lidar(obstacles, buildings=self.buildings)
 
+    def _log(self, message):
+        if self.log_enabled:
+            log_event(message)
+
+    def _log_world_events(self):
+        for pl in self.places:
+            key = id(pl)
+            seen = self._place_visits.get(key, 0)
+            if len(pl.visitor_log) > seen:
+                for color in pl.visitor_log[seen:]:
+                    self._log(f"Посетитель: человек '{color}' в месте '{pl.type}' "
+                              f"({pl.x:.0f}, {pl.y:.0f}); всего посещений: {len(pl.visitor_log)}")
+                self._place_visits[key] = len(pl.visitor_log)
+        for l in self.litters:
+            if id(l) not in self._detected_litters and self._is_litter_visible(l):
+                self._detected_litters.add(id(l))
+                l.detected = True
+                d = math.hypot(l.x - self.robot.x, l.y - self.robot.y)
+                self._log(f"Обнаружен мусор в ({l.x:.0f}, {l.y:.0f}), дистанция {d:.0f} px")
+
     def _current_target(self):
         if self.phase == 'route' and self.wp_idx < len(self.route):
             return self.route[self.wp_idx]
@@ -780,13 +826,6 @@ class RobotEnvWaypoints(gym.Env):
                           key=lambda l: math.hypot(l.x - self.robot.x, l.y - self.robot.y))
             return (nearest.x, nearest.y)
         return None
-
-    def _check_collision(self):
-        for obj in (self.people + self.cyclists + self.cars +
-                    self.places + self.trees):
-            if math.hypot(self.robot.x - obj.x, self.robot.y - obj.y) < self.COLLISION_RADIUS:
-                return True
-        return False
 
     def _ray_intersects_building(self, x1, y1, x2, y2):
         for building in self.buildings:
@@ -805,47 +844,6 @@ class RobotEnvWaypoints(gym.Env):
         t = ((x1 - x3) * (y3 - y4) - (y1 - y3) * (x3 - x4)) / denom
         u = -((x1 - x2) * (y1 - y3) - (y1 - y2) * (x1 - x3)) / denom
         return 0 <= t <= 1 and 0 <= u <= 1
-
-    def _is_object_visible(self, obj_x, obj_y, obj_radius=6):
-        r = self.robot
-        dx = obj_x - r.x
-        dy = obj_y - r.y
-        dist = math.hypot(dx, dy)
-        if dist > r.camera_range:
-            return False
-        angle_to_obj = math.degrees(math.atan2(dy, dx)) % 360
-        in_camera_fov = False
-        for i in range(r.num_cameras):
-            cam_dir = (r.direction + i * 360 / r.num_cameras) % 360
-            angle_diff = abs(angle_to_obj - cam_dir)
-            angle_diff = min(angle_diff, 360 - angle_diff)
-            if angle_diff <= r.camera_angle / 2:
-                in_camera_fov = True
-                break
-        if not in_camera_fov:
-            return False
-        if self._ray_intersects_building(r.x, r.y, obj_x, obj_y):
-            return False
-        all_obstacles = self.cars + self.places + self.trees
-        for obstacle in all_obstacles:
-            obs_dist = math.hypot(obstacle.x - r.x, obstacle.y - r.y)
-            if obs_dist < dist:
-                if self._point_on_ray(r.x, r.y, obj_x, obj_y,
-                                      obstacle.x, obstacle.y, obstacle_radius=15):
-                    return False
-        return True
-
-    def _point_on_ray(self, x1, y1, x2, y2, px, py, obstacle_radius=15):
-        dx = x2 - x1
-        dy = y2 - y1
-        line_len_sq = dx * dx + dy * dy
-        if line_len_sq < 1e-6:
-            return False
-        t = max(0, min(1, ((px - x1) * dx + (py - y1) * dy) / line_len_sq))
-        proj_x = x1 + t * dx
-        proj_y = y1 + t * dy
-        dist_to_line = math.hypot(px - proj_x, py - proj_y)
-        return dist_to_line < obstacle_radius
 
     def _to_robot_frame(self, tx, ty):
         r = self.robot
@@ -882,24 +880,19 @@ class RobotEnvWaypoints(gym.Env):
             elif self.phase == 'route' and i > self.wp_idx:
                 pygame.draw.circle(self.screen, (0, 0, 255), (wx, wy), 7, 1)
 
+        for obj in self.litters:
+            obj.draw(self.screen, self.robot, self.show_all_objects)
+        for obj in self.cars:
+            obj.draw(self.screen, self.robot, self.show_all_objects)
+        for obj in self.places:
+            obj.draw(self.screen, self.robot, self.show_all_objects)
         for building in self.buildings:
             building.draw(self.screen)
-        for obj in self.litters:
-            obj.draw(self.screen, self.robot, False)
-        for obj in self.cars:
-            obj.draw(self.screen, self.robot, False)
-        for obj in self.places:
-            obj.draw(self.screen, self.robot, False)
         for p in self.people:
-            p.draw(self.screen, self.robot, False)
+            p.draw(self.screen, self.robot, self.show_all_objects)
         for c in self.cyclists:
-            c.draw(self.screen, self.robot, False)
-
+            c.draw(self.screen, self.robot, self.show_all_objects)
         self.robot.draw(self.screen)
-
-        sorted_trees = sorted(self.trees, key=lambda t: t.y)
-        for obj in sorted_trees:
-            obj.draw(self.screen, self.robot, False)
 
         # маршрут A*
         path = getattr(self.fsm, 'path', None) if self.fsm else None
@@ -911,6 +904,10 @@ class RobotEnvWaypoints(gym.Env):
                 pygame.draw.circle(surface, (0, 200, 255, 100), p, 3)
             self.screen.blit(surface, (0, 0))
 
+        # деревья отрисовываем поверх всех объектов
+        for obj in sorted(self.trees, key=lambda t: t.y):
+            obj.draw(self.screen, self.robot, self.show_all_objects)
+
         # HUD
         mode_names = {1: 'CRUISE', 2: 'SLOWDOWN', 3: 'EMERGENCY'}
         mode_str = mode_names.get(self.fsm.movement.current_mode, '?') if self.fsm else '?'
@@ -918,8 +915,9 @@ class RobotEnvWaypoints(gym.Env):
         rec = getattr(self.fsm, 'recovery_count', 0) if self.fsm else 0
         hud1 = (f"Фаза: {self.phase} | Точка: {self.wp_idx}/{len(self.route)} | "
                 f"Мусор: {len(self.litters)} | Шаг: {self.step_count}/{self.max_steps}")
+        view = "Весь мир" if self.show_all_objects else "Датчики"
         hud2 = (f"FSM: {state_str} | Режим: {mode_str} | "
-                f"Recovery: {rec}")
+                f"Recovery: {rec} | Обзор: {view}")
         self.screen.blit(self.font.render(hud1, True, (255, 255, 255)), (12, 12))
         self.screen.blit(self.font.render(hud2, True, (255, 255, 0)), (12, 32))
         pygame.display.flip()
@@ -935,9 +933,9 @@ class RobotEnvWaypoints(gym.Env):
 
 if __name__ == '__main__':
     env = RobotEnvWaypoints(render_mode='human', stage=2)
-    obs, _ = env.reset(seed=42)
+    obs, _ = env.reset(seed=52)
     print(f"Размер наблюдения: {obs.shape}")
-    print("ESC/Q — выход | R — новый эпизод | P — пауза | L — лог вкл/выкл")
+    print("ESC/Q - выход | R - новый эпизод | P - пауза | E - обзор")
 
     running = True
     paused = False
@@ -954,11 +952,13 @@ if __name__ == '__main__':
                     obs, _ = env.reset()
                 elif event.key == pygame.K_p:
                     paused = not paused
-                elif event.key == pygame.K_l:
-                    env.debug_log = not env.debug_log
+                elif event.key == pygame.K_e:
+                    env.show_all_objects = not env.show_all_objects
+                    env._log(f"Режим отображения: "
+                             f"{'Весь мир' if env.show_all_objects else 'Датчики'}")
 
         if paused:
-            pygame.time.wait(30)
+            pygame.time.wait(16)
             continue
 
         obs, reward, terminated, truncated, info = env.step(env.action_space.sample())
@@ -973,6 +973,11 @@ if __name__ == '__main__':
                   f"{env.stats['collisions_dynamic']}, "
                   f"путь={env.stats['distance_traveled']:.0f}px, "
                   f"reward={env.stats['total_reward']:.1f} ---")
+            env._log(f"Итог эпизода {episode}: wp={env.wp_idx}/{len(env.route)}, "
+                     f"мусор={len(env.litters)}, recovery={rec}, EMG={env.emergency_ticks}, "
+                     f"шагов={env.step_count}, путь={env.stats['distance_traveled']:.0f}px, "
+                     f"коллизии={env.stats['collisions_static']}/{env.stats['collisions_dynamic']}, "
+                     f"награда={env.stats['total_reward']:.1f}")
             obs, _ = env.reset()
 
     env.close()
