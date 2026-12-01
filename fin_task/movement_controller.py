@@ -1,4 +1,5 @@
 import math
+from simulation import TICK_RATE
 from typing import Tuple
 
 
@@ -9,7 +10,6 @@ class MovementController:
 
     # физика
     MAX_LINEAR_SPEED = 0.7      # м/с
-    MIN_DRIVE_SPEED = 0.1       # м/с
     NARROW_SPEED = 0.30         # м/с
     LINEAR_ACCEL = 0.7          # м/с**2
     LINEAR_DECEL = 1.5          # м/с**2
@@ -17,7 +17,7 @@ class MovementController:
     MAX_ANGULAR_SPEED = 3.45    # рад/с
     MIN_ANGULAR_SPEED = 0.35    # рад/с
     PIXELS_PER_METER = 20.0
-    FPS = 30.0
+    FPS = float(TICK_RATE)
 
     # безопасность
     CORRIDOR_HALF_WIDTH = 19.0
@@ -32,25 +32,23 @@ class MovementController:
 
     TTC_SLOW = 5.0
     TTC_EMERGENCY = 1.0
-    TTC_HYSTERESIS = 0.5
     TTC_V_REF_MIN = 0.35
-    EMERGENCY_TIMEOUT = 150
+    EMERGENCY_TIMEOUT = int(5.0 * TICK_RATE)
 
     FRONT_CONE = math.radians(50)
     FRONT_CONE_DIRECT = math.radians(15)
     WALL_CONE = math.radians(70)
-    REAR_CONE = math.radians(45)
 
     VFH_THRESHOLD = 2.0
     VFH_SMOOTH_WINDOW = 5
     VFH_DYNAMIC_PENALTY = 4.0
-    OBSTACLE_MEMORY_TTL = 60
+    OBSTACLE_MEMORY_TTL = int(2.0 * TICK_RATE)
 
     # RECOVERY по дуге
     RECOVERY_OMEGA = 0.35            # рад/с
     RECOVERY_TARGET_TURN = math.radians(80)
-    RECOVERY_MAX_TICKS = 150
-    RECOVERY_MIN_TICKS = 25
+    RECOVERY_MAX_TICKS = int(5.0 * TICK_RATE)
+    RECOVERY_MIN_TICKS = int(0.85 * TICK_RATE)
     REAR_HALF_WIDTH = 15.0
     REAR_STOP_DIST = 20.0
 
@@ -259,11 +257,6 @@ class MovementController:
                 best = min(best, r.lidar_distances[j])
         return best
 
-    def _rear_blocked(self) -> bool:
-        heading = math.radians(self.env.robot.direction)
-        return self._path_clearance(heading, self.REAR_HALF_WIDTH, 90.0,
-                                    backward=True) < self.REAR_STOP_DIST
-
     def _update_mode(self, target_angle: float):
         heading = math.radians(self.env.robot.direction)
         v = abs(self.current_linear_vel)
@@ -409,14 +402,14 @@ class MovementController:
             center = self._norm(heading + (s + width / 2.0) * self.ray_step)
             diff = abs(self._norm(center - target_angle))
             score = math.degrees(diff) + 20.0 / max(width, 1)
-            if self.last_side is not None and now - self.last_side_tick < 90:
+            if self.last_side is not None and now - self.last_side_tick < int(3.0 * TICK_RATE):
                 side = 'left' if self._norm(center - target_angle) > 0 else 'right'
                 if side == self.last_side:
                     score -= 10.0
             if score < best_score:
                 best_score, best_valley = score, (s, width)
 
-        if (self.last_valley_start is not None and now - self.last_valley_tick < 60):
+        if (self.last_valley_start is not None and now - self.last_valley_tick < int(2.0 * TICK_RATE)):
             ls, lw = self.last_valley_start, self.last_valley_width
             if lw > 0 and all(free[(ls + k) % n] for k in range(lw)):
                 best_valley = (ls, lw)
