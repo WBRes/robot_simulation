@@ -1,4 +1,5 @@
 import math
+from simulation import TICK_RATE
 import heapq
 from typing import List, Optional, Tuple
 
@@ -23,7 +24,7 @@ class CostMapSafeTurn:
     W_TURN = 0.30
     W_CLEAR = 0.20
     HYSTERESIS_BONUS = 0.30
-    HYSTERESIS_TTL = 120
+    HYSTERESIS_TTL = int(4.0 * TICK_RATE)
 
     def __init__(self, cell_size=CELL_SIZE, map_radius=MAP_RADIUS,
                  directions=DIRECTIONS, robot_radius=ROBOT_RADIUS,
@@ -357,37 +358,3 @@ class GlobalPathPlanner:
             out.append(pts[best])
             i = best
         return out
-
-class DynamicDangerDetector:
-    def __init__(self, freeze_distance: float = 30.0,
-                 freeze_angle_cone_deg: float = 60.0,
-                 still_as_static_ticks: int = 60):
-        self.freeze_distance = freeze_distance
-        self.freeze_angle_cone = freeze_angle_cone_deg
-        self.still_as_static_ticks = still_as_static_ticks
-
-    def check(self, robot_x, robot_y, robot_direction_deg,
-              people, cyclists, freeze_post_cooldown_active=False) -> bool:
-        if freeze_post_cooldown_active:
-            return False
-        for obj in list(people) + list(cyclists):
-            if getattr(obj, 'state', None) == 'resting':
-                continue
-            if getattr(obj, 'still_ticks', 0) >= self.still_as_static_ticks:
-                continue
-            dist = math.hypot(obj.x - robot_x, obj.y - robot_y)
-            if dist > self.freeze_distance:
-                continue
-            a = math.degrees(math.atan2(obj.y - robot_y, obj.x - robot_x)) % 360
-            diff = (a - robot_direction_deg + 180) % 360 - 180
-            if abs(diff) >= self.freeze_angle_cone:
-                continue
-            px, py = getattr(obj, 'prev_x', obj.x), getattr(obj, 'prev_y', obj.y)
-            vx, vy = obj.x - px, obj.y - py
-            speed = math.hypot(vx, vy)
-            if speed < 0.05:
-                return True
-            if vx * (robot_x - obj.x) + vy * (robot_y - obj.y) < 0:
-                continue
-            return True
-        return False
